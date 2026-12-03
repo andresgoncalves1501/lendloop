@@ -1,0 +1,81 @@
+{
+  "id": "LndLpErrHandler1",
+  "name": "LendLoop – Error handler",
+  "nodes": [
+    {
+      "id": "bece1db9-162a-451e-b81a-a6f1c997f449",
+      "name": "On workflow error",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [0, 300],
+      "parameters": {}
+    },
+    {
+      "id": "6dd888d8-42dd-43ec-ab67-9a12b4021e98",
+      "name": "Describe failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "parameters": {
+        "jsCode": "// Turns n8n's error-trigger data into an alert. Failures inside an execution\n// arrive as `execution`; failures of the trigger itself (e.g. the schedule)\n// arrive as `trigger`.\nconst d = $input.first().json;\nconst workflow = d.workflow?.name ?? 'Unknown workflow';\nconst exec = d.execution ?? {};\nconst error = exec.error ?? d.trigger?.error ?? {};\nconst lines = [\n  `Workflow: ${workflow}`,\n  `Failed node: ${exec.lastNodeExecuted ?? error.node?.name ?? 'n/a'}`,\n  `Error: ${error.message ?? 'Unknown error'}`,\n  error.description ? `Details: ${error.description}` : null,\n  `Mode: ${exec.mode ?? d.trigger?.mode ?? 'n/a'}`,\n  exec.id ? `Execution: ${exec.id}` : null,\n  exec.url ? `Open in n8n: ${exec.url}` : null,\n].filter(Boolean);\nreturn [{ json: {\n  subject: `LendLoop automation failed: ${workflow}`,\n  text: `${lines.join('\\n')}\\n\\n\\u2014 LendLoop error handler`,\n} }];"
+      }
+    },
+    {
+      "id": "3485fa7c-9daf-4e2b-bf28-18e6f781d0ec",
+      "name": "Email admin",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [440, 300],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "fromEmail": "={{ $env.LENDLOOP_FROM_EMAIL }}",
+        "toEmail": "={{ $env.LENDLOOP_ADMIN_EMAIL }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.text }}",
+        "options": {}
+      },
+      "credentials": {
+        "smtp": {
+          "id": "",
+          "name": "LendLoop SMTP"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "On workflow error": {
+      "main": [
+        [
+          {
+            "node": "Describe failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Describe failure": {
+      "main": [
+        [
+          {
+            "node": "Email admin",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {},
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": false
+  }
+}

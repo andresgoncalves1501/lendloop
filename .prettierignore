@@ -1,0 +1,5 @@
+.next
+.convex
+convex/_generated
+pnpm-lock.yaml
+next-env.d.ts

@@ -1,0 +1,30 @@
+services:
+  n8n:
+    image: n8nio/n8n:latest
+    ports:
+      - "5678:5678"
+    environment:
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      # The HMAC Code nodes need Node's crypto module.
+      - NODE_FUNCTION_ALLOW_BUILTIN=crypto
+      - GENERIC_TIMEZONE=${GENERIC_TIMEZONE:-UTC}
+      - N8N_WEBHOOK_SECRET=${N8N_WEBHOOK_SECRET}
+      - LENDLOOP_APP_URL=${LENDLOOP_APP_URL:-http://host.docker.internal:3000}
+      - LENDLOOP_CONVEX_SITE_URL=${LENDLOOP_CONVEX_SITE_URL}
+      - LENDLOOP_FROM_EMAIL=${LENDLOOP_FROM_EMAIL}
+      - LENDLOOP_ADMIN_EMAIL=${LENDLOOP_ADMIN_EMAIL}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - n8n_data:/home/node/.n8n
+    depends_on:
+      - mailpit
+
+  mailpit:
+    image: axllent/mailpit:latest
+    ports:
+      - "8025:8025"
+      - "1025:1025"
+
+volumes:
+  n8n_data:

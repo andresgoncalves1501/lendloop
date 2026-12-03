@@ -1,0 +1,402 @@
+{
+  "name": "LendLoop – Daily overdue reminder",
+  "nodes": [
+    {
+      "id": "0c4f809a-084f-4bb1-8707-74469dca04b8",
+      "name": "Every day at 08:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [0, 300],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "daysInterval": 1,
+              "triggerAtHour": 8
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "f73f86ae-b2c8-4dbd-ae6d-d0d8bb0fafbb",
+      "name": "Sign request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "parameters": {
+        "jsCode": "// GET /api/overdue has no body, so the signature covers `${timestamp}.`\nconst crypto = require('crypto');\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = 'sha256=' + crypto\n  .createHmac('sha256', $env.N8N_WEBHOOK_SECRET)\n  .update(`${timestamp}.`)\n  .digest('hex');\nreturn [{ json: { timestamp, signature } }];"
+      }
+    },
+    {
+      "id": "8b473b16-38e1-4068-a649-13248a687a37",
+      "name": "Fetch overdue loans",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [440, 300],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.LENDLOOP_CONVEX_SITE_URL }}/api/overdue",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "5f2213b7-239c-43aa-8578-6c6814978b61",
+      "name": "Prepare reminders",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [660, 200],
+      "parameters": {
+        "jsCode": "// One item per overdue loan, skipping loans already reminded today so a\n// manual re-run of the workflow does not email borrowers twice.\nconst today = new Date().toISOString().slice(0, 10);\nconst items = $input.first().json.items ?? [];\nreturn items\n  .filter((loan) => !(loan.lastReminderAt ?? '').startsWith(today))\n  .map((loan) => ({ json: { ...loan, reminderDate: today } }));"
+      }
+    },
+    {
+      "id": "0e4b9422-fff6-4d77-af94-e75c27fbc1bc",
+      "name": "Loop over loans",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [880, 200],
+      "parameters": {
+        "options": {}
+      }
+    },
+    {
+      "id": "6d9db13d-d80f-4142-8530-3055820cb8fa",
+      "name": "Email borrower",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1100, 280],
+      "parameters": {
+        "fromEmail": "={{ $env.LENDLOOP_FROM_EMAIL }}",
+        "toEmail": "={{ $json.borrowerEmail }}",
+        "subject": "=Reminder: please return {{ $json.toolName }}",
+        "emailFormat": "text",
+        "text": "=Hi {{ $json.borrowerName }},\n\nThe {{ $json.toolName }} you borrowed from {{ $json.ownerName }} was due back on {{ DateTime.fromISO($json.dueDate).toLocaleString(DateTime.DATE_FULL) }} ({{ $json.daysOverdue }} day(s) ago).\n\nPlease arrange to return it as soon as you can.\n\n— LendLoop",
+        "options": {}
+      },
+      "credentials": {
+        "smtp": {
+          "id": "",
+          "name": "LendLoop SMTP"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "309bfe70-7c05-4e75-aa7d-8c499a9e701b",
+      "name": "Sign 'overdue_reminder_sent' write-back",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1320, 180],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Signs a write-back for LendLoop with the same HMAC scheme LendLoop uses:\n// x-lendloop-signature = sha256=hex(HMAC_SHA256(secret, `${timestamp}.${body}`))\nconst crypto = require('crypto');\nconst source = $('Loop over loans').item.json;\nconst body = JSON.stringify({\n  eventId: `overdue-reminder:${source.requestId}:${source.reminderDate}`,\n  requestId: source.requestId,\n  type: 'overdue_reminder_sent',\n  occurredAt: new Date().toISOString(),\n});\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = 'sha256=' + crypto\n  .createHmac('sha256', $env.N8N_WEBHOOK_SECRET)\n  .update(`${timestamp}.${body}`)\n  .digest('hex');\nreturn { json: { body, timestamp, signature } };"
+      }
+    },
+    {
+      "id": "fb5f23d0-356c-4989-bcf6-48bfc120ab74",
+      "name": "Write back: reminder sent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1540, 180],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LENDLOOP_APP_URL }}/api/webhooks/n8n",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "ded17645-abc9-4db7-b8f2-0b54db67a931",
+      "name": "Record email failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1320, 400],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Keep looping: one bad address must not stop the other reminders. The\n// failure is counted in \"Check results\" and fails the run at the end.\nconst loan = $('Loop over loans').item.json;\nreturn { json: { requestId: loan.requestId, failed: 'email', error: String($json.error?.message ?? $json.error ?? 'Email failed') } };"
+      }
+    },
+    {
+      "id": "a38fd629-6a84-4554-9c49-9e85d3ac12c9",
+      "name": "Fail: fetch overdue loans",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [660, 440],
+      "parameters": {
+        "errorMessage": "=Could not fetch overdue loans from LendLoop after 3 attempts: {{ $json.error?.message ?? JSON.stringify($json.error ?? $json) }}"
+      }
+    },
+    {
+      "id": "95539215-e3d3-4d26-9689-6bcc3609fa67",
+      "name": "Check results",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1100, 0],
+      "parameters": {
+        "jsCode": "// Runs once the loop is done. Each item is a write-back response or a\n// recorded failure (`failed` is 'email' or 'write-back').\nconst results = $input.all().map((i) => i.json);\nconst failures = results.filter((r) => r.failed || r.error);\nreturn [{ json: {\n  processed: results.length,\n  failed: failures.length,\n  details: failures.map((f) => `${f.requestId ?? 'unknown request'}: ${f.failed ?? 'write-back'} failed (${String(f.error).slice(0, 200)})`).join('; '),\n} }];"
+      }
+    },
+    {
+      "id": "5bd5942c-545b-4253-b6cc-523c6d72b6fa",
+      "name": "Any failures?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1320, 0],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "704f8de3-cab7-4827-b85b-402585ede3eb",
+              "leftValue": "={{ $json.failed }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "5653a611-4bfc-4419-b6e7-e4640beef8c5",
+      "name": "Fail: some reminders failed",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [1540, -20],
+      "parameters": {
+        "errorMessage": "={{ $json.failed }} of {{ $json.processed }} overdue reminders failed: {{ $json.details }}"
+      }
+    },
+    {
+      "id": "bf4e1c46-a78c-42dd-b894-16afec5469c2",
+      "name": "Record write-back failure",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1760, 320],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// The reminder was emailed but LendLoop didn't record it (so it may be sent\n// again tomorrow). Counted in \"Check results\", which fails the run.\nconst loan = $('Loop over loans').item.json;\nreturn { json: { requestId: loan.requestId, failed: 'write-back', error: String($json.error?.message ?? $json.error ?? 'Write-back failed') } };"
+      }
+    }
+  ],
+  "connections": {
+    "Every day at 08:00": {
+      "main": [
+        [
+          {
+            "node": "Sign request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign request": {
+      "main": [
+        [
+          {
+            "node": "Fetch overdue loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch overdue loans": {
+      "main": [
+        [
+          {
+            "node": "Prepare reminders",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Fail: fetch overdue loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare reminders": {
+      "main": [
+        [
+          {
+            "node": "Loop over loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop over loans": {
+      "main": [
+        [
+          {
+            "node": "Check results",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Email borrower",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email borrower": {
+      "main": [
+        [
+          {
+            "node": "Sign 'overdue_reminder_sent' write-back",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record email failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign 'overdue_reminder_sent' write-back": {
+      "main": [
+        [
+          {
+            "node": "Write back: reminder sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write back: reminder sent": {
+      "main": [
+        [
+          {
+            "node": "Loop over loans",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record write-back failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record email failure": {
+      "main": [
+        [
+          {
+            "node": "Loop over loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check results": {
+      "main": [
+        [
+          {
+            "node": "Any failures?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any failures?": {
+      "main": [
+        [
+          {
+            "node": "Fail: some reminders failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record write-back failure": {
+      "main": [
+        [
+          {
+            "node": "Loop over loans",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "LndLpErrHandler1"
+  },
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "id": "LndLpOverdueRmnd"
+}

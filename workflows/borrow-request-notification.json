@@ -1,0 +1,432 @@
+{
+  "name": "LendLoop – Borrow request notifications",
+  "nodes": [
+    {
+      "id": "68abe04d-4415-40d1-bbfc-ec8ab059a9fe",
+      "name": "Borrow request webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [0, 300],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "lendloop-borrow-request",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "webhookId": "cd8d6146-a68a-460b-98f0-62798854c544"
+    },
+    {
+      "id": "d34071b3-9be4-4ee0-9938-2052d64bc1da",
+      "name": "Verify HMAC signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [220, 300],
+      "parameters": {
+        "jsCode": "// Verifies LendLoop's HMAC-SHA256 signature over the exact raw request body\n// (the Webhook node's \"Raw Body\" option), and rejects requests older than 5 min.\nconst crypto = require('crypto');\nconst MAX_AGE_SECONDS = 300;\nconst secret = $env.N8N_WEBHOOK_SECRET;\nconst item = $input.first();\nconst headers = item.json.headers ?? {};\nconst signature = String(headers['x-lendloop-signature'] ?? '');\nconst timestamp = String(headers['x-lendloop-timestamp'] ?? '');\n\nconst fail = (reason) => [{ json: { valid: false, reason } }];\nif (!secret) return fail('N8N_WEBHOOK_SECRET is not configured');\nif (!signature || !timestamp) return fail('Missing signature headers');\nconst ts = Number(timestamp);\nif (!Number.isInteger(ts) || Math.abs(Date.now() / 1000 - ts) > MAX_AGE_SECONDS) {\n  return fail('Signature expired');\n}\n\nconst raw = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\nconst expected = 'sha256=' + crypto.createHmac('sha256', secret).update(`${timestamp}.${raw}`).digest('hex');\nconst a = Buffer.from(expected);\nconst b = Buffer.from(signature);\nif (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return fail('Invalid signature');\n\nlet payload;\ntry {\n  payload = JSON.parse(raw);\n} catch {\n  return fail('Body is not valid JSON');\n}\nconst EVENTS = ['borrow_request.created', 'borrow_request.approved', 'borrow_request.declined', 'borrow_request.returned'];\nif (!EVENTS.includes(payload.event) || !payload.recipient?.email || !payload.eventId || !payload.requestId) {\n  return fail('Unexpected payload');\n}\nreturn [{ json: { valid: true, payload } }];"
+      }
+    },
+    {
+      "id": "fb75da26-5ccc-4978-b6a4-fcacd3f55ff4",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [440, 300],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "ee95e426-b843-4ffc-b750-97a1d31d20ae",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "0238eb82-aaaa-428f-9446-f74270124093",
+      "name": "Compose email",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [680, 200],
+      "parameters": {
+        "jsCode": "// Builds the subject and body for each borrow-request event. The payload only\n// holds what the email needs: recipient name/email, the other party's name,\n// the tool name and the dates.\nconst p = $input.first().json.payload;\nconst fmt = (iso) => DateTime.fromISO(iso).toLocaleString(DateTime.DATE_FULL);\nconst range = `${fmt(p.startDate)} to ${fmt(p.dueDate)}`;\nconst tool = p.tool.name;\nconst other = p.counterpart.name;\n\nconst messages = {\n  'borrow_request.created': {\n    subject: `${other} wants to borrow your ${tool}`,\n    body: `${other} would like to borrow your \"${tool}\" from ${range}.\\n\\nApprove or decline the request on your dashboard:`,\n  },\n  'borrow_request.approved': {\n    subject: `Approved: you can borrow the ${tool}`,\n    body: `Good news! ${other} approved your request to borrow the \"${tool}\" from ${range}. Please return it by ${fmt(p.dueDate)}.\\n\\nSee your loans on your dashboard:`,\n  },\n  'borrow_request.declined': {\n    subject: `Your request for the ${tool} was declined`,\n    body: `Sorry, the \"${tool}\" isn't available from ${range}, so your request was declined.\\n\\nBrowse other tools from your dashboard:`,\n  },\n  'borrow_request.returned': {\n    subject: `Thanks for returning the ${tool}`,\n    body: `${other} marked the \"${tool}\" as returned. Thanks for borrowing responsibly!\\n\\nYour dashboard:`,\n  },\n};\nconst m = messages[p.event];\nreturn [{\n  json: {\n    toEmail: p.recipient.email,\n    subject: m.subject,\n    text: `Hi ${p.recipient.name},\\n\\n${m.body}\\n${p.dashboardUrl}\\n\\n\\u2014 LendLoop`,\n  },\n}];"
+      }
+    },
+    {
+      "id": "c7e1b2ca-acd8-4e12-9297-c24734fda60e",
+      "name": "Email recipient",
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [920, 200],
+      "parameters": {
+        "fromEmail": "={{ $env.LENDLOOP_FROM_EMAIL }}",
+        "toEmail": "={{ $json.toEmail }}",
+        "subject": "={{ $json.subject }}",
+        "emailFormat": "text",
+        "text": "={{ $json.text }}",
+        "options": {}
+      },
+      "credentials": {
+        "smtp": {
+          "id": "",
+          "name": "LendLoop SMTP"
+        }
+      },
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "cd0c66a6-6a3b-4ffa-8c7d-c8cf9b677745",
+      "name": "Sign 'notified' write-back",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1160, 100],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Signs a write-back for LendLoop with the same HMAC scheme LendLoop uses:\n// x-lendloop-signature = sha256=hex(HMAC_SHA256(secret, `${timestamp}.${body}`))\nconst crypto = require('crypto');\nconst source = $('Verify HMAC signature').item.json.payload;\nconst body = JSON.stringify({\n  eventId: source.eventId,\n  requestId: source.requestId,\n  type: source.recipientRole === 'owner' ? 'owner_notified' : 'requester_notified',\n  occurredAt: new Date().toISOString(),\n});\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = 'sha256=' + crypto\n  .createHmac('sha256', $env.N8N_WEBHOOK_SECRET)\n  .update(`${timestamp}.${body}`)\n  .digest('hex');\nreturn { json: { body, timestamp, signature } };"
+      }
+    },
+    {
+      "id": "9183b12f-0fb0-4a74-91c2-590c877bd6a6",
+      "name": "Write back: notified",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1380, 100],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LENDLOOP_APP_URL }}/api/webhooks/n8n",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "3f799c30-6c02-4148-b11d-4c2cbbd3c7d5",
+      "name": "Respond 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1600, 100],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"ok\": true }",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "6a884737-5e9b-4226-ac42-b533bd05ff71",
+      "name": "Sign 'notification_failed' write-back",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1160, 320],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Signs a write-back for LendLoop with the same HMAC scheme LendLoop uses:\n// x-lendloop-signature = sha256=hex(HMAC_SHA256(secret, `${timestamp}.${body}`))\nconst crypto = require('crypto');\nconst source = $('Verify HMAC signature').item.json.payload;\nconst body = JSON.stringify({\n  eventId: `notification-failed:${source.requestId}:${$execution.id}`,\n  requestId: source.requestId,\n  type: 'notification_failed',\n  occurredAt: new Date().toISOString(),\n  error: String($json.error?.message ?? $json.error ?? 'Email delivery failed').slice(0, 500),\n});\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = 'sha256=' + crypto\n  .createHmac('sha256', $env.N8N_WEBHOOK_SECRET)\n  .update(`${timestamp}.${body}`)\n  .digest('hex');\nreturn { json: { body, timestamp, signature } };"
+      }
+    },
+    {
+      "id": "6ecf91f4-aef0-4446-a8c5-5b740d4ff5c3",
+      "name": "Write back: notification failed",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1380, 320],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.LENDLOOP_APP_URL }}/api/webhooks/n8n",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-lendloop-timestamp",
+              "value": "={{ $json.timestamp }}"
+            },
+            {
+              "name": "x-lendloop-signature",
+              "value": "={{ $json.signature }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.body }}",
+        "options": {}
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "b1e1dc85-9237-44b7-aa4a-de5e57922bba",
+      "name": "Respond 502 (email failed)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [1600, 320],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={ \"ok\": false, \"error\": \"Email delivery failed\" }",
+        "options": {
+          "responseCode": 502
+        }
+      }
+    },
+    {
+      "id": "32196367-6606-4a6f-afa7-a12a19c383df",
+      "name": "Respond 401 (bad signature)",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [680, 480],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { ok: false, error: $json.reason } }}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "ca58a03f-852a-4fa7-be54-e006559fb113",
+      "name": "Write-back failed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1820, 100],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "7a1acbd5-3162-47bb-bada-257cc4bfbe99",
+              "leftValue": "={{ $json.error !== undefined }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "ff9565e3-d2a7-4068-b92a-b68d31788abf",
+      "name": "Fail: write-back",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [2040, 80],
+      "parameters": {
+        "errorMessage": "=Email sent for {{ $('Verify HMAC signature').item.json.payload.eventId }}, but LendLoop could not record it: {{ JSON.stringify($json.error) }}"
+      }
+    },
+    {
+      "id": "52a372b7-dfeb-4fd4-bc56-baaa4512d3f6",
+      "name": "Fail: email not sent",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [1820, 320],
+      "parameters": {
+        "errorMessage": "=Could not email the {{ $('Verify HMAC signature').item.json.payload.recipientRole }} for {{ $('Verify HMAC signature').item.json.payload.eventId }}: {{ $('Email recipient').item.json.error?.message ?? 'email node failed' }}"
+      }
+    }
+  ],
+  "connections": {
+    "Borrow request webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Compose email",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 (bad signature)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Email recipient": {
+      "main": [
+        [
+          {
+            "node": "Sign 'notified' write-back",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Sign 'notification_failed' write-back",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign 'notified' write-back": {
+      "main": [
+        [
+          {
+            "node": "Write back: notified",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write back: notified": {
+      "main": [
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign 'notification_failed' write-back": {
+      "main": [
+        [
+          {
+            "node": "Write back: notification failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write back: notification failed": {
+      "main": [
+        [
+          {
+            "node": "Respond 502 (email failed)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compose email": {
+      "main": [
+        [
+          {
+            "node": "Email recipient",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 200": {
+      "main": [
+        [
+          {
+            "node": "Write-back failed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write-back failed?": {
+      "main": [
+        [
+          {
+            "node": "Fail: write-back",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 502 (email failed)": {
+      "main": [
+        [
+          {
+            "node": "Fail: email not sent",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": "LndLpErrHandler1"
+  },
+  "tags": [],
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "id": "LndLpBorrowNotif"
+}
